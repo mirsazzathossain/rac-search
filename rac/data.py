@@ -3,7 +3,7 @@ import os, json, random, collections
 from .config import CFG, DATA, EVAL_SETS, FAKE, SETUP
 from .fake import fake_datasets
 from .retriever import Retriever
-from .utils import log, mkd, write_jsonl_gz
+from .utils import log, mkd, write_jsonl_gz, read_jsonl_gz
 from .wiki import prepare_sr1
 
 
@@ -70,13 +70,32 @@ def load_2wiki(split):
     return out
 
 
-def prepare():
+def prepare(text_only=False):
+    """questions and corpus, then the passage embeddings (needs the GPU). text_only: stop before the embeddings"""
     if os.path.exists(os.path.join(DATA, "DONE")):
         log("[prepare] cached:", open(os.path.join(DATA, "DONE")).read()[:300])
         return
     if SETUP == "sr1":
         return prepare_sr1()
     mkd(DATA)
+    if not os.path.exists(os.path.join(DATA, "TEXT")):
+        prepare_text()
+    if text_only:
+        return
+    corpus, train, evals = (list(read_jsonl_gz(os.path.join(DATA, f"{x}.jsonl.gz"))) for x in ("corpus", "train", "eval"))
+    if not FAKE:
+        import torch
+        r = Retriever(corpus, build=True)
+        torch.save(r.emb.cpu(), os.path.join(DATA, "e5_emb.pt"))
+        del r
+    info = dict(corpus=len(corpus), train=len(train), eval=len(evals),
+                train_by_set=dict(collections.Counter(q["set"] for q in train)),
+                eval_by_set=dict(collections.Counter(q["set"] for q in evals)))
+    json.dump(info, open(os.path.join(DATA, "DONE"), "w"))
+    log("[prepare] done", info)
+
+
+def prepare_text():
     rng = random.Random(CFG["data_seed"])
     W = CFG["doc_words"]
     if FAKE:
@@ -123,13 +142,4 @@ def prepare():
     write_jsonl_gz(os.path.join(DATA, "train.jsonl.gz"), [strip(q) for q in train])
     write_jsonl_gz(os.path.join(DATA, "eval.jsonl.gz"), [strip(q) for q in evals])
     log(f"[prepare] corpus {len(corpus)} passages | train {len(train)} | eval {len(evals)}")
-    if not FAKE:
-        import torch
-        r = Retriever(corpus, build=True)
-        torch.save(r.emb.cpu(), os.path.join(DATA, "e5_emb.pt"))
-        del r
-    info = dict(corpus=len(corpus), train=len(train), eval=len(evals),
-                train_by_set=dict(collections.Counter(q["set"] for q in train)),
-                eval_by_set=dict(collections.Counter(q["set"] for q in evals)))
-    json.dump(info, open(os.path.join(DATA, "DONE"), "w"))
-    log("[prepare] done", info)
+    open(os.path.join(DATA, "TEXT"), "w").close()

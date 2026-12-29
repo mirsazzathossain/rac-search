@@ -41,30 +41,42 @@ tested are skipped, so run it again whenever new runs have finished. The two run
 from google.colab import runtime; runtime.unassign()
 ```
 
-## A GPU server with Docker (one or more 80 GB GPUs per machine)
+## A cluster with conda, where Chinese models are not allowed
 
-Needs an NVIDIA driver 580 or newer, the NVIDIA container toolkit, and about 80 GB of disk. Run this on every machine. The machines need no
-connection to each other: the queue on Hugging Face gives each GPU a different run, and Colab sessions can work on it at the same time.
+The cluster runs the second model family, `meta-llama/Llama-3.1-8B-Instruct`. `cluster/env.sh` sets `RAC_MODELS=llama8b`: no other model
+can be downloaded, loaded or queued on that machine. Accept the Llama license on Hugging Face first; a fine-grained token also needs
+access to public gated repositories. Needs an NVIDIA driver 580 or newer and 80 GB of disk that login and GPU nodes share.
+
+On the login node (internet, no GPU):
 ```bash
 git clone https://github.com/mirsazzathossain/rac-search.git && cd rac-search
-export HF_TOKEN=...             # write access
-./docker/run.sh build           # before the GPU time starts, if the machine is reachable
-./docker/run.sh fetch           # also before: downloads the model and the datasets
-./docker/run.sh doctor          # must end with READY
-./docker/run.sh start 10        # trains for 10 hours on every GPU, then saves and stops
-./docker/run.sh logs            # follow it (Ctrl+C only leaves the log)
+export HF_TOKEN=...
+export RAC_SCRATCH=/path/to/shared/scratch/rac      # set it in every shell, or edit cluster/env.sh
+bash cluster/setup.sh                               # conda environment, model, data
 ```
-Give `start` about 30 minutes less than the time you have. An unfinished run is saved and continues anywhere, on this server or on Colab.
+On the GPU nodes (no internet needed), either through Slurm, after adding your partition and account to the file:
+```bash
+sbatch cluster/job.sbatch                           # two jobs, one GPU each, 12 h
+```
+or directly on a node:
+```bash
+nohup bash cluster/train.sh 10 > train.log 2>&1 &   # 10 hours on every GPU of the node, then it saves and stops
+tail -F $RAC_SCRATCH/rac/logs/gpu*.log
+```
+Results stay in `$RAC_SCRATCH/rac/hub`. Afterwards, if the cluster's rules allow it, upload them from the login node:
+```bash
+source cluster/env.sh && rac sync
+```
 
-## Order of the runs (28 left after the five November runs)
+## Order of the runs
 
 1. Our method: anchor on reading only, search only, answer span only, reasoning only, voters by evidence set
 2. Training on Wikipedia: vote and RAC
 3. Remaining ablations and direct fixes
 4. Other label-free methods: Intuitor, EMPO, OM-GRPO, Co-rewarding, SIOP
 5. Sensitivity ($\beta$ = 0.01, 0.16; $\theta_c$ = 0.5, 1.0) and RAC to 600 steps
-6. Other backbones: Qwen2.5-3B, Llama-3.2-3B (accept the Llama license on Hugging Face first)
-7. Extra, only with `--stage 7`: finer grids, gold on the other backbones and on Wikipedia, seeds 2 and 3
+6. Second model family, Llama-3.1-8B: RAC, vote, gold, KL, reading only, search only (on the cluster, or with `--stage 6`)
+7. Extra, only with `--stage 7`: Qwen2.5-3B, finer grids, gold on Wikipedia, seeds 2 and 3
 
 How one run serves several tables:
 - The main table is filled by `evalwiki`: trained on the closed multi-hop corpus, tested on the seven benchmarks. Say so in the paper.

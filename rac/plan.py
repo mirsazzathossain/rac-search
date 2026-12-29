@@ -1,22 +1,23 @@
 """Every training run the paper needs, in the order they should be done, and the bookkeeping that keeps sessions from repeating or
 sharing a run. `hours` are A100 estimates: 7B closed-corpus runs from the November logs, everything else guessed from them."""
 import json, os, tempfile, time
-from .config import ARMS, MODELS, run_name, runs_dir
+from .config import ARMS, MODELS, ONLY, run_name, runs_dir
 
 STALE = 90 * 60          # a run whose last sign of life is older than this belongs to a dead session and may be continued
 
 
 def _e(stage, arm, seed=1, setup="closed", model="7b", steps=300, **cfg):
-    base = {"closed": 12.0, "wiki": 15.0}[setup] * (0.6 if model != "7b" else 1.0)
+    base = {"closed": 12.0, "wiki": 15.0}[setup] * (0.6 if model == "3b" else 1.0)
     slow = 1.6 if ARMS[arm].get("ema") and ARMS[arm]["reward"] == "teacher" else 1.3 if arm in ("siop", "intuitor", "rac_klreward") else 1.0
     return dict(stage=stage, arm=arm, seed=seed, setup=setup, model=model, steps=steps, cfg=cfg, hours=base * slow * (1 if steps == 300 else (steps - 300) / 300),
                 name=run_name(arm, seed, cfg), folder=runs_dir(setup, model))
 
 
 STAGES = {1: "our method: placement of the anchor and main ablations", 2: "training on Wikipedia", 3: "remaining ablations and direct fixes",
-          4: "other label-free methods", 5: "sensitivity and long training", 6: "other backbones",
+          4: "other label-free methods", 5: "sensitivity and long training", 6: "second model family (for a machine with RAC_MODELS set, or with --stage 6)",
           7: "extra (optional: only with --stage 7)"}
-OPTIONAL = {7}
+OPTIONAL = {6, 7}
+SECOND = next((m for m in ONLY if m != "7b"), "llama8b")
 PLAN = (
     # 1. vote, gold, vote_kl, vote_iv_rkl and vote_iv exist from November
     [_e(1, a) for a in ("vote", "gold", "vote_kl", "vote_iv_rkl", "vote_iv", "vote_rkl", "vote_skl", "vote_akl", "rac_reason", "rac_evidence")]
@@ -27,13 +28,31 @@ PLAN = (
     # 5. theta = 1 is also the exact-match ablation; beta = 0 is vote_iv
     + [_e(5, "vote_iv_rkl", theta=1.0), _e(5, "vote_iv_rkl", kl_beta=0.16), _e(5, "vote_iv_rkl", kl_beta=0.01),
        _e(5, "vote_iv_rkl", theta=0.5), _e(5, "vote_iv_rkl", steps=600)]
-    + [_e(6, a, 1, "closed", m) for m in ("3b", "llama") for a in ("vote", "vote_iv_rkl")]
+    + [_e(6, a, 1, "closed", SECOND) for a in ("vote_iv_rkl", "vote", "gold", "vote_kl", "vote_rkl", "vote_skl")]
     # 7
     + [_e(7, a) for a in ("rac_answer", "vote_noans")] + [_e(7, "vote_iv_rkl", min_votes=3)]
     + [_e(7, "vote_iv_rkl", kl_beta=b) for b in (0.02, 0.08)] + [_e(7, "vote_iv_rkl", theta=t) for t in (0.6, 0.9)]
-    + [_e(7, "gold", 1, "closed", m) for m in ("3b", "llama")] + [_e(7, "gold", 1, "wiki")]
+    + [_e(7, a, 1, "closed", "3b") for a in ("vote", "vote_iv_rkl", "gold")] + [_e(7, "gold", 1, "wiki")]
     + [_e(7, a, s) for s in (2, 3) for a in ("vote_iv_rkl", "vote", "vote_kl", "gold")]
 )
+
+
+class LocalApi:
+    """the few calls of the Hugging Face API that the queue needs, on a folder shared by all jobs of a machine without internet"""
+    def __init__(self, folder):
+        self.folder = folder
+        os.makedirs(folder, exist_ok=True)
+
+    def list_repo_files(self, *a, **k):
+        return [os.path.relpath(os.path.join(d, f), self.folder) for d, _, ff in os.walk(self.folder) for f in ff if not f.endswith(".part")]
+
+    def upload_file(self, path_or_fileobj, path_in_repo, **k):
+        dst = os.path.join(self.folder, path_in_repo)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        data = path_or_fileobj if isinstance(path_or_fileobj, bytes) else open(path_or_fileobj, "rb").read()
+        with open(f"{dst}.{os.getpid()}.part", "wb") as f:
+            f.write(data)
+        os.replace(f"{dst}.{os.getpid()}.part", dst)
 
 
 class Board:
@@ -46,9 +65,11 @@ class Board:
         self.files = set(self.api.list_repo_files(self.repo, repo_type="dataset"))
 
     def _json(self, path):
-        from huggingface_hub import hf_hub_download
         if path not in self.files:
             return {}
+        if isinstance(self.api, LocalApi):
+            return json.load(open(os.path.join(self.api.folder, path)))
+        from huggingface_hub import hf_hub_download
         try:
             return json.load(open(hf_hub_download(self.repo, path, repo_type="dataset")))
         except Exception as e:
@@ -90,6 +111,8 @@ class Board:
 
 
 def wanted(stages=None, setup=None):
+    if ONLY:
+        return [e for e in PLAN if e["model"] in ONLY and (not stages or e["stage"] in stages) and (not setup or e["setup"] == setup)]
     return [e for e in PLAN if (e["stage"] in stages if stages else e["stage"] not in OPTIONAL) and (not setup or e["setup"] == setup)]
 
 

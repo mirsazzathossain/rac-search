@@ -6,7 +6,7 @@ import json, os
 
 DEFAULTS = dict(
     model="Qwen/Qwen2.5-7B-Instruct", retriever="intfloat/e5-base-v2",
-    local_root="/content/rac", hf_repo=None, runs_dir="runs7b", fake=False, data_seed=0,
+    local_root="/content/rac", hf_repo=None, hub_dir=None, runs_dir="runs7b", fake=False, data_seed=0,
     setup="closed",                      # "closed" (HotpotQA + MuSiQue + 2Wiki passages) or "sr1" (2018 Wikipedia, 7 test sets)
     # closed setup
     n_train_hotpot=400, n_train_musique_by_hop={"2": 500, "3": 500, "4": 500},
@@ -65,12 +65,19 @@ ARMS = {
     "rac_klreward": dict(reward="iv", kl_in_reward=True),
 }
 ALIAS = {"ttrl": "vote", "rac": "vote_iv_rkl", "rac_novoter": "vote_rkl", "search_anchor": "vote_skl"}
-MODELS = {"7b": "Qwen/Qwen2.5-7B-Instruct", "3b": "Qwen/Qwen2.5-3B-Instruct", "llama": "meta-llama/Llama-3.2-3B-Instruct"}
+MODELS = {"7b": "Qwen/Qwen2.5-7B-Instruct", "3b": "Qwen/Qwen2.5-3B-Instruct",
+          "llama8b": "meta-llama/Llama-3.1-8B-Instruct", "mistral": "mistralai/Mistral-7B-Instruct-v0.3"}
+# RAC_MODELS=llama8b on a machine where only some models are allowed: nothing else can be downloaded, loaded or queued there
+ONLY = [m for m in os.environ.get("RAC_MODELS", "").split(",") if m]
+assert all(m in MODELS for m in ONLY), f"RAC_MODELS must name models from {sorted(MODELS)}"
+
 
 CFG = dict(DEFAULTS)
 if os.environ.get("RAC_CONFIG") and os.path.exists(os.environ["RAC_CONFIG"]):
     CFG.update(json.load(open(os.environ["RAC_CONFIG"])))
 FAKE = bool(CFG["fake"])
+if ONLY and os.environ.get("RAC_CONFIG") and not FAKE and CFG["model"] not in [MODELS[m] for m in ONLY]:
+    raise SystemExit(f"{CFG['model']} is not allowed on this machine (RAC_MODELS={','.join(ONLY)})")
 ROOT = CFG["local_root"]
 SETUP = CFG["setup"]
 assert SETUP in ("closed", "sr1"), f"unknown setup {SETUP}"
@@ -81,7 +88,9 @@ EVAL_SETS = SR1_SETS if SETUP == "sr1" else ["hotpot", "musique_2hop", "musique_
 
 def runs_dir(setup, model="7b"):
     """folder on Hugging Face; the 7B folders are the ones of the November runs"""
-    return ("runs7b" if setup == "closed" else "runs_sr1") + ("" if model == "7b" else f"_{model}")
+    if model == "7b":
+        return "runs7b" if setup == "closed" else "runs_sr1"
+    return f"runs_{model}" if setup == "closed" else f"runs_sr1_{model}"
 
 
 def run_name(arm, seed, cfg=None):

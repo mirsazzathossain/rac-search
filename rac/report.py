@@ -138,7 +138,7 @@ def report():
     def P(*a):
         s = " ".join(str(x) for x in a); print(s, flush=True); out.append(s)
     hub = Hub(CFG["hf_repo"])
-    folders = sorted({f.split("/")[0] for f in hub.files() if f.startswith(("runs7b", "runs_sr1")) and "/eval/" in f})
+    folders = sorted({f.split("/")[0] for f in hub.files() if f.startswith(("runs7b/", "runs_")) and "/eval/" in f})
     hub.pull([f"{d}/*/{x}" for d in folders for x in ("eval/*", "train_log.jsonl", "DONE", "config.json")], rep)
     for d in folders:
         runs = load(os.path.join(rep, d))

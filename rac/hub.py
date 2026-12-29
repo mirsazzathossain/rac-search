@@ -1,6 +1,7 @@
-"""Private Hugging Face dataset repo used as the only storage. Nothing is written to Google Drive."""
+"""Storage: a private Hugging Face dataset repo or, on machines without internet, a folder with the same layout (--offline) that
+`python -m rac sync` uploads later. Nothing is written to Google Drive."""
 import os, time, random, glob, shutil
-from .config import FAKE, ROOT
+from .config import CFG, FAKE, ROOT
 from .utils import log, mkd
 
 
@@ -10,10 +11,10 @@ class Hub:
     def __init__(self, repo):
         self.repo = repo
         self.local = None
-        assert FAKE or repo, "no Hugging Face repo set; results would be lost with the session"
-        if FAKE:
-            self.local = mkd(os.path.join(ROOT, "_hub_mirror"))
+        if FAKE or CFG["hub_dir"]:
+            self.local = mkd(CFG["hub_dir"] or os.path.join(ROOT, "_hub_mirror"))
             return
+        assert repo, "no Hugging Face repo set; results would be lost with the session"
         from huggingface_hub import HfApi
         self.api = HfApi()
         self.api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
@@ -25,7 +26,8 @@ class Hub:
                 rel = os.path.relpath(f, local_dir)
                 if os.path.isfile(f) and (patterns is None or any(_fnmatch(rel, p) for p in patterns)):
                     mkd(os.path.dirname(os.path.join(dst, rel)))
-                    shutil.copy(f, os.path.join(dst, rel))
+                    shutil.copy(f, os.path.join(dst, rel) + ".part")       # never leave a half-written file behind
+                    os.replace(os.path.join(dst, rel) + ".part", os.path.join(dst, rel))
             return True
         for t in range(tries):
             try:
