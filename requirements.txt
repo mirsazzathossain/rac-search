@@ -1,0 +1,8 @@
+vllm
+peft
+transformers
+huggingface_hub
+safetensors
+numpy
+pandas
+pyarrow
