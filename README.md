@@ -3,18 +3,14 @@
 Label-free GRPO for a search agent on one 80 GB GPU. All results, logs and checkpoints are saved to your **private Hugging Face
 dataset repo** (`<you>/evigate-runs`, the one that holds the November runs). Google Drive is not used.
 
-Keep the GitHub repo private until the review is over.
-
 ## Colab
 
-**Cell 1, setup.** Colab secrets needed: `HF_TOKEN` (write access) and `GH_TOKEN` (GitHub token that can read this repo). Change `USER`.
+**Cell 1, setup.** Needs one Colab secret: `HF_TOKEN` with write access, notebook access on.
 ```python
 import os
 from google.colab import userdata
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
-os.environ["GH_TOKEN"] = userdata.get("GH_TOKEN")
-os.environ["GH_USER"] = "USER"
-!git clone -q https://$GH_TOKEN@github.com/$GH_USER/rac-search.git /content/rac-search
+!git clone -q https://github.com/mirsazzathossain/rac-search.git /content/rac-search
 %cd /content/rac-search
 ```
 
