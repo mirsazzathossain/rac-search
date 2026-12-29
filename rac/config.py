@@ -24,6 +24,9 @@ DEFAULTS = dict(
     siop_lambda=0.5, len_floor=2, copy_penalty=0.25, ent_coef=0.01,
     # evaluation and saving
     eval_every=50, eval_from=0, ckpt_every=50, push_every=10, n_samples_log=3,
+    step_ckpts=True,                     # keep the adapter of every checkpoint under ckpts/step<N> (the hub's history is not needed to find it)
+    hub_optimizer=True,                  # False: the optimizer state stays on this machine's disk (a third of the storage; a run that
+                                         # continues on another machine then restarts AdamW's moments)
     keep_activations="auto",             # layers that keep their activations instead of recomputing them; auto: as many as fit
 )
 

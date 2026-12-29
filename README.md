@@ -3,6 +3,25 @@
 Label-free GRPO for a search agent on one 80 GB GPU. All results, logs and checkpoints are saved to your **private Hugging Face
 dataset repo** (`<you>/evigate-runs`, the one that holds the November runs). Google Drive is not used.
 
+## The short plan: one run per arm
+
+The paper needs five training runs and four analyses. Everything else below is optional.
+
+| Machine | Command | What it gives |
+|---|---|---|
+| A100 | `python -m rac train vote_rkl:1 vote_skl:1` | Qwen: the anchor on the reading turn alone and on the search turns alone |
+| H100 node, or A100 | `python -m rac train rac:1 vote:1 gold:1 --model llama8b` | Llama: RAC, the vote and gold labels. On the node, `bash cluster/train.sh` runs the same three |
+| either | `python -m rac excess --model llama8b` | Llama: what the vote pays for before training |
+| either | `python -m rac swap --model llama8b` | Llama: search of one checkpoint read by another |
+| A100 | `python -m rac excess` | Qwen: the same analysis, now with four search features |
+| CPU | `python -m rac report` | all tables as text: exact match, label-free stop, paired differences |
+
+Optional, in this order: `python -m rac train omgrpo:1` (one published label-free method), `python -m rac swap` (Qwen),
+`python -m rac evalwiki` (the seven Search-R1 benchmarks; one A100 session and 90 GB of disk).
+
+A run is 300 steps and took 10 to 13 hours on an A100 with Qwen. A stopped run continues from its last checkpoint when the
+same command is given again.
+
 ## Colab
 
 **Cell 1, setup.** Needs one Colab secret: `HF_TOKEN` with write access, notebook access on.
@@ -47,26 +66,23 @@ The cluster runs the second model family, `meta-llama/Llama-3.1-8B-Instruct`. `c
 can be downloaded, loaded or queued on that machine. Accept the Llama license on Hugging Face first; a fine-grained token also needs
 access to public gated repositories. Needs an NVIDIA driver 580 or newer and 80 GB of disk that login and GPU nodes share.
 
-On the login node (internet, no GPU):
+Step by step, with the order of the runs and what to do when something fails: [`cluster/H100.md`](cluster/H100.md). In short:
 ```bash
-git clone https://github.com/mirsazzathossain/rac-search.git && cd rac-search
-export HF_TOKEN=...
-export RAC_SCRATCH=/path/to/shared/scratch/rac      # set it in every shell, or edit cluster/env.sh
-bash cluster/setup.sh                               # conda environment, model, data
+export RAC_SCRATCH=/path/with/100GB/rac             # set it in every shell, or edit cluster/env.sh
+bash cluster/setup.sh                               # asks for the token; environment, account checks, model, data
+nohup bash cluster/train.sh > train.log 2>&1 &      # every GPU of the node, until the queue is empty
+tail -F train.log $RAC_SCRATCH/rac/logs/gpu*.log
 ```
-On the GPU nodes (no internet needed), either through Slurm, after adding your partition and account to the file:
+The token is kept in `$RAC_SCRATCH/.hf_token`, never in the repository. With Slurm: `sbatch cluster/job.sbatch`, after adding your
+partition and account to the file.
+
+If the node reaches Hugging Face, everything is uploaded while training runs. If it does not, `train.sh` says `OFFLINE`, results
+stay in `$RAC_SCRATCH/rac/hub`, and the login node uploads them:
 ```bash
-sbatch cluster/job.sbatch                           # two jobs, one GPU each, 12 h
+nohup bash cluster/sync.sh 20 > sync.log 2>&1 &     # every 20 minutes; once more by hand after the last run
 ```
-or directly on a node:
-```bash
-nohup bash cluster/train.sh 10 > train.log 2>&1 &   # 10 hours on every GPU of the node, then it saves and stops
-tail -F $RAC_SCRATCH/rac/logs/gpu*.log
-```
-Results stay in `$RAC_SCRATCH/rac/hub`. Afterwards, if the cluster's rules allow it, upload them from the login node:
-```bash
-source cluster/env.sh && rac sync
-```
+Every run now also stores the adapter of each checkpoint by name, in `ckpts/step0050/` to `ckpts/step0300/`. Earlier runs keep
+theirs in the repo's history; both are found by `swap` and `evalwiki`.
 
 ## Order of the runs
 
@@ -75,8 +91,10 @@ source cluster/env.sh && rac sync
 3. Remaining ablations and direct fixes
 4. Other label-free methods: Intuitor, EMPO, OM-GRPO, Co-rewarding, SIOP
 5. Sensitivity ($\beta$ = 0.01, 0.16; $\theta_c$ = 0.5, 1.0) and RAC to 600 steps
-6. Second model family, Llama-3.1-8B: RAC, vote, gold, KL, reading only, search only (on the cluster, or with `--stage 6`)
+6. Second model family, Llama-3.1-8B: RAC, vote, gold (on the cluster, or with `--stage 6`)
 7. Extra, only with `--stage 7`: Qwen2.5-3B, finer grids, gold on Wikipedia, seeds 2 and 3
+8. Second model family, only with `--stage 8`: reading only, search only, KL on all tokens, OM-GRPO, SIOP, Intuitor
+9. Second model family, only with `--stage 9`: a second run of RAC, vote, the three anchors and gold; a third run of the vote and RAC
 
 How one run serves several tables:
 - The main table is filled by `evalwiki`: trained on the closed multi-hop corpus, tested on the seven benchmarks. Say so in the paper.

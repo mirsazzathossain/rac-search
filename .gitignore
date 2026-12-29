@@ -4,3 +4,6 @@ __pycache__/
 *.json.tmp
 report_out/
 scratch/
+*.log
+nohup.out
+.hf_token

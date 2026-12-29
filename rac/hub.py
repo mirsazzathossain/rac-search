@@ -50,17 +50,18 @@ class Hub:
                 time.sleep(15 * (t + 1))
         raise RuntimeError("cannot list the Hugging Face repo; refusing to start (a restart from step 0 would overwrite results)")
 
-    def pull(self, patterns, local_dir):
+    def pull(self, patterns, local_dir, ignore=()):
         if self.local is not None:
             for rel in self.files():
-                if any(_fnmatch(rel, p) for p in patterns):
+                if any(_fnmatch(rel, p) for p in patterns) and not any(_fnmatch(rel, p) for p in ignore):
                     mkd(os.path.dirname(os.path.join(local_dir, rel)))
                     shutil.copy(os.path.join(self.local, rel), os.path.join(local_dir, rel))
             return
         from huggingface_hub import snapshot_download
         for t in range(5):
             try:
-                snapshot_download(self.repo, repo_type="dataset", allow_patterns=patterns, local_dir=local_dir)
+                snapshot_download(self.repo, repo_type="dataset", allow_patterns=patterns, ignore_patterns=list(ignore) or None,
+                                  local_dir=local_dir)
                 return
             except Exception as e:
                 log(f"[hub] download failed ({t + 1}/5): {str(e)[:200]}")

@@ -20,6 +20,10 @@ def adapter_at(hub, run, step):
     dst = os.path.join(ROOT, "adapters", f"{run}_{step}")
     st, ck = f"{RD}/{run}/state.json", f"{RD}/{run}/ckpt"
     files = [f"{ck}/adapter_config.json", f"{ck}/adapter_model.safetensors"]
+    named = f"{RD}/{run}/ckpts/step{step:04d}"
+    if f"{named}/adapter_model.safetensors" in set(hub.files()):      # runs since 30 December keep every checkpoint by name
+        hub.pull([f"{named}/*"], dst)
+        return os.path.join(dst, named)
     if hub.local is not None:
         hub.pull([st] + files, dst)
         p = os.path.join(dst, st)
@@ -231,6 +235,20 @@ def excess(per_set=150, G=12):
         pmi[own[j]] = lp[j] - lp[j + 1]
     F = {"number of searches": [t.n_search for t in trajs], "answer in own passages": [float(grounded(t, agent.corpus)) for t in trajs],
          "answer length": [len(norm_answer(t.answer or "").split()) for t in trajs], "evidence PMI of answer": pmi}
+    # search-side features, so that "no excess along the search" rests on more than the number of searches
+    import difflib
+    keys = [k for g0 in range(0, len(trajs), G) for k in voter_keys(trajs[g0:g0 + G])]
+    dups = [c for g0 in range(0, len(trajs), G) for c in [collections.Counter(keys[g0:g0 + G])] * G]
+    def _qsim(t, k):
+        nq = norm_answer(t.q["question"])
+        return float(np.mean([difflib.SequenceMatcher(None, q, nq).ratio() for q in k])) if k else 0.0
+    def _chain(t):
+        gt, titles = t.q.get("gold_titles") or [], set(agent.corpus[d]["title"] for d in t.docs)
+        return float(bool(gt) and all(g in titles for g in gt))
+    F.update({"repeats another rollout's queries": [float(c[k] > 1) for c, k in zip(dups, keys)],
+              "query similar to the question": [_qsim(t, k) for t, k in zip(trajs, keys)],
+              "distinct passages retrieved": [len(set(t.docs)) for t in trajs],
+              "full evidence chain retrieved": [_chain(t) for t in trajs]})
     L = [f"== excess at step 0, {CFG['model']}, {len(qs)} questions x {G} rollouts: vote - gold [95% CI] | gold | same sign on"]
     rows = []
     for name, v in F.items():
@@ -248,7 +266,7 @@ def excess(per_set=150, G=12):
         m, lo, hi = bootstrap(ex)
         nz = [x for x in ex if abs(x) > 1e-12]
         rows.append(dict(feature=name, excess=ex, gold=gd))
-        L.append(f"{name:<26}{m:+.3f} [{lo:+.3f}, {hi:+.3f}] | {_mean(gd):+.3f} | {_mean([float(x * m > 0) for x in nz]):.2f} of {len(nz)} questions")
+        L.append(f"{name:<36}{m:+.3f} [{lo:+.3f}, {hi:+.3f}] | {_mean(gd):+.3f} | {_mean([float(x * m > 0) for x in nz]):.2f} of {len(nz)} questions")
     write_jsonl_gz(os.path.join(od, "rows.jsonl.gz"), rows)
     _report(L, od, hub, out)
 

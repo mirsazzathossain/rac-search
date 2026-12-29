@@ -137,7 +137,7 @@ class Trainer:
             return
         if files:
             shutil.rmtree(self.rdir, ignore_errors=True); mkd(self.rdir)
-            self.hub.pull([self.hub_path + "/*", self.hub_path + "/**"], ROOT)
+            self.hub.pull([self.hub_path + "/*", self.hub_path + "/**"], ROOT, ignore=[self.hub_path + "/ckpts/*"])
             log(f"[train {self.name}] pulled {len(files)} files from the hub")
             if os.path.exists(st) and not os.path.exists(os.path.join(self.rdir, "ckpt", "adapter_model.safetensors")):
                 raise RuntimeError("state.json pulled without its checkpoint; refusing to resume")
@@ -182,6 +182,10 @@ class Trainer:
             os.replace(ck, old)
         os.replace(tmp, ck)
         shutil.rmtree(old, ignore_errors=True)
+        if CFG["step_ckpts"]:             # named copy of this step's adapter; the optimizer stays with the latest checkpoint only
+            dst = mkd(os.path.join(self.rdir, "ckpts", f"step{self.step:04d}"))
+            for f in ("adapter_config.json", "adapter_model.safetensors"):
+                shutil.copy(os.path.join(ck, f), os.path.join(dst, f))
         st = os.path.join(self.rdir, "state.json")
         with open(st + ".tmp", "w") as f:
             json.dump(dict(step=self.step), f)
@@ -199,7 +203,11 @@ class Trainer:
         """state.json goes up only together with its checkpoint, so the two always match on the hub"""
         with open(os.path.join(self.rdir, "heartbeat.json"), "w") as f:      # tells `next` in other sessions that this run is alive
             json.dump(dict(time=time.time(), step=self.step, owner=os.environ.get("RAC_OWNER"), stopped=stopped), f)
-        return self.hub.push(self.rdir, self.hub_path, LOG_FILES + (["ckpt/*", "state.json"] if ckpt else []))
+        ck = ["ckpt/*"] if CFG["hub_optimizer"] else ["ckpt/adapter_*", "ckpt/README.md", "ckpt/ema.pt"]
+        ok = self.hub.push(self.rdir, self.hub_path, LOG_FILES + (ck + ["ckpts/*/*", "state.json"] if ckpt else []))
+        if ok and ckpt:                    # the named copies are stored now; this disk keeps only the latest checkpoint
+            shutil.rmtree(os.path.join(self.rdir, "ckpts"), ignore_errors=True)
+        return ok
 
     # ---------------------------------------------------------------- one update
     def _lora(self):

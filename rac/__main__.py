@@ -1,6 +1,8 @@
 """Command line. Examples:
   python -m rac next                            do the next runs of the paper until the session's time is up (start this everywhere)
   python -m rac launch --gpus 0,1,2,3           the same on a server: one `next` per GPU, all sharing one data folder
+  python -m rac launch --analyses               the same, plus the step-0 analysis first and the swap and the report at the end
+  python -m rac hfcheck                         token, account, results repo, model licence and storage (needs internet, no GPU)
   python -m rac fetch | doctor                  download everything; check the machine (before GPU time starts)
   python -m rac plan                            every run of the paper: done, running, paused or not started
   python -m rac train rac:2                     one chosen run (arm:seed)
@@ -9,14 +11,15 @@
   python -m rac evalwiki                        test every finished closed-corpus run on the seven Wikipedia benchmarks (no training)
   python -m rac status                          runs and storage on Hugging Face
   python -m rac smoke                           test of the whole pipeline on a toy model (CPU)"""
-import argparse, json, os, shutil, subprocess, sys, time, uuid
+import argparse, json, os, shutil, subprocess, sys, threading, time, uuid
 from .config import ALIAS, ARMS, DEFAULTS, MODELS, ONLY, run_name, runs_dir
-from .plan import OPTIONAL, STAGES, Board, LocalApi, pick, wanted
+from .plan import LATER, OPTIONAL, STAGES, Board, LocalApi, pick, wanted
 
 # settings that must equal the November 2026 runs for a new seed to count as the same experiment
 MATCH = ["model", "retriever", "data_seed", "n_train_hotpot", "n_train_musique_by_hop", "n_hotpot_corpus_train", "n_eval", "doc_words",
          "e5_maxlen", "max_turns", "max_search", "topk", "max_tokens_per_turn", "max_model_len", "temperature", "batch_q", "group", "lr",
          "warmup_steps", "min_votes", "grad_clip", "tis_cap", "lora_r", "lora_alpha", "sr1_train", "sr1_eval"]
+HUB_OPT = os.environ.get("RAC_HUB_OPTIMIZER", "1") != "0"      # 0: checkpoints go to Hugging Face without the optimizer state
 REFERENCE = {"closed": ["runs7b/vote_iv_rkl_s1"], "wiki": ["runs_sr1/vote_s1", "runs_sr1/gold_s1", "runs7b/vote_iv_rkl_s1"]}
 
 
@@ -37,6 +40,96 @@ def hf(args):
         return api, f"{api.whoami()['name']}/evigate-runs"
     except Exception as e:
         raise SystemExit(f"Hugging Face did not accept HF_TOKEN, or it cannot be reached from here: {str(e)[:200]}")
+
+
+def hfcheck(a):
+    """With internet, before anything is downloaded or trained: token, account, results repo, November's settings, model licence and
+    storage. Exit code 3: Hugging Face cannot be reached from this machine (train with --offline there and `sync` from a machine
+    that can reach it)."""
+    import urllib.error, urllib.request
+    end = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    try:
+        urllib.request.urlopen(f"{end}/api/models?limit=1", timeout=20).read(1)
+    except urllib.error.HTTPError:
+        pass                                         # it answered, which is all this asks
+    except Exception as e:
+        print(f"Hugging Face cannot be reached from this machine: {str(e)[:150]}")
+        raise SystemExit(3)
+    if a.quick:
+        return print("Hugging Face can be reached from this machine")
+    bad = []
+    def say(ok, what, fix=""):
+        print(f"  {'ok  ' if ok else 'FAIL'}  {what}" + ("" if ok else f"  ->  {fix}"), flush=True)
+        if not ok:
+            bad.append(what)
+    def stop(code=1):                                # 2: the token itself is missing or was rejected
+        print(f"\n{len(bad)} problem(s) to fix before starting")
+        raise SystemExit(code)
+    from huggingface_hub import HfApi, hf_hub_download
+    tok = os.environ.get("HF_TOKEN")
+    if not tok:
+        say(False, "HF_TOKEN is set", "run `bash cluster/setup.sh` (it asks for the token), or export HF_TOKEN=...")
+        stop(2)
+    api = HfApi(token=tok)
+    try:
+        who = api.whoami()
+    except Exception as e:
+        say(False, "Hugging Face accepts the token", str(e)[:150])
+        stop(2)
+    name, role = who.get("name"), ((who.get("auth") or {}).get("accessToken") or {}).get("role", "unknown")
+    want = os.environ.get("RAC_HF_USER")
+    say(not want or name == want, f"the token belongs to {name}", f"expected {want}: use that account's token, or change RAC_HF_USER in cluster/env.sh")
+    say(role != "read", f"token type: {role}", "a read token cannot save results; create a token with write access")
+    repo = a.repo or f"{name}/evigate-runs"
+    try:
+        info = api.dataset_info(repo)
+        say(bool(info.private), f"{repo} is private", "the submission is anonymous: set the repo to private in its settings on Hugging Face")
+    except Exception as e:
+        if "404" not in str(e) and "not found" not in str(e).lower():
+            say(False, f"{repo} can be read", str(e)[:150])
+            stop()
+        try:
+            api.create_repo(repo, repo_type="dataset", private=True)
+            print(f"        {repo} did not exist; created it, private. It holds no earlier runs")
+        except Exception as e2:
+            say(False, f"{repo} can be created", str(e2)[:150])
+            stop()
+    try:
+        api.upload_file(path_or_fileobj=time.ctime().encode(), path_in_repo="doctor.txt", repo_id=repo, repo_type="dataset", commit_message="hfcheck")
+        say(True, f"can write to {repo}")
+    except Exception as e:
+        say(False, f"can write to {repo}", str(e)[:150] + " (a fine-grained token needs write access to this repo)")
+    files = set(api.list_repo_files(repo, repo_type="dataset"))
+    ref = f"{REFERENCE['closed'][0]}/config.json"
+    if a.no_match:
+        print("        --no-match: new runs use the defaults in rac/config.py, not the settings of earlier runs")
+    else:
+        say(ref in files, f"settings of the November runs are in the repo ({ref})",
+            "set RAC_REPO to the repo that holds them; or, if there is none, RAC_NO_MATCH=1 to train with the defaults in rac/config.py")
+    for m in ONLY or [a.model]:
+        try:
+            hf_hub_download(MODELS[m], "config.json", token=tok)
+            say(True, f"{MODELS[m]} can be downloaded with this token")
+        except Exception as e:
+            say(False, f"{MODELS[m]} can be downloaded with this token", "accept the model's licence on its Hugging Face page with this account; "
+                "a fine-grained token also needs read access to public gated repos (" + str(e)[:80] + ")")
+    rd = runs_dir("closed", (ONLY or [a.model])[0])
+    have = sorted({f.split("/")[1] for f in files if f.startswith(rd + "/") and f.endswith("/DONE")})
+    todo = [e for e in wanted(None, "closed") if e["name"] not in have]
+    print(f"        {rd}: {len(have)} finished runs; {len(todo)} in the queue")
+    per, limit = (6 if HUB_OPT else 2), (1000 if who.get("isPro") else 100)
+    try:
+        used = api.dataset_info(repo, expand=["usedStorage"]).used_storage / 1e9
+        print(f"        storage: {repo} uses {used:.0f} GB, history included. A run adds about {per} GB, the queue about {per * len(todo)} GB. "
+              f"This account ({'PRO' if limit > 100 else 'free'}) holds {limit} GB of private data, all its repos together")
+        say(used + per * len(todo) < limit or bool(os.environ.get("RAC_STORAGE_OK")), "the queue fits into the account's private storage",
+            "uploads would be refused part of the way. Either export RAC_HUB_OPTIMIZER=0 (every checkpoint is stored, without the optimizer "
+            "state: about 2 GB a run), or get more storage (PRO: 1 TB); RAC_STORAGE_OK=1 skips this check")
+    except Exception as e:
+        print(f"        storage: could not read it ({str(e)[:100]}); a run adds about {per} GB, a free account holds {limit} GB of private data")
+    if bad:
+        stop()
+    print("\nHUGGING FACE READY")
 
 
 def parse_runs(specs):
@@ -148,13 +241,13 @@ def show_plan(board):
     for k, title in STAGES.items():
         if not wanted([k]):
             continue
-        print(f"\n{k}. {title}")
+        print(f"\n{k}. {title}" + ("   [not in the queue; start it with --stage " + str(k) + "]" if ONLY and k in LATER else ""))
         for e in wanted([k]):
             st, at = board.state(e["folder"], e["name"], e["steps"], model=MODELS[e["model"]])
             left[k] = left.get(k, 0) + (0 if st == "done" else e["hours"] * (1 - (at % 300) / 300))
             print(f"   {st:<8} {at:>4}/{e['steps']}  {e['setup']:<7}{e['model']:<6} {e['name']}")
         print(f"   hours left, estimated: {left[k]:.0f}")
-    print(f"\nestimated A100 hours left, without the optional stage: {sum(v for k, v in left.items() if ONLY or k not in OPTIONAL):.0f}")
+    print(f"\nestimated A100 hours left, without the optional stage: {sum(v for k, v in left.items() if (k not in LATER if ONLY else k not in OPTIONAL)):.0f}")
 
 
 def train_one(e, a, api, repo, owner, refs):
@@ -163,7 +256,7 @@ def train_one(e, a, api, repo, owner, refs):
     if key not in refs:
         refs[key] = reference_settings(api, repo, e["setup"], a.no_match)
     cfg = dict(refs[key], hf_repo=repo, local_root=a.root, hub_dir=hub_dir(a), setup="sr1" if e["setup"] == "wiki" else "closed", runs_dir=e["folder"],
-               steps=e["steps"], model=MODELS[e["model"]], deadline=session_deadline(a.hours),
+               steps=e["steps"], model=MODELS[e["model"]], deadline=session_deadline(a.hours), hub_optimizer=HUB_OPT,
                # at step 0 every 7B run is the same untrained model, already evaluated in November
                eval_from=100 if e["setup"] == "closed" and e["model"] == "7b" else 0, **e["cfg"])
     print(f"\n######## {e['folder']}/{e['name']} to step {e['steps']} | time left: {time_left(a) / 3600:.1f} h", flush=True)
@@ -222,8 +315,11 @@ def doctor(a, api, repo):
     t = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     say(t.returncode == 0, "GPU computes: " + (t.stdout.strip().splitlines() or [""])[-1],
         (t.stderr.strip().splitlines() or ["?"])[-1][:200] + " (the driver must be 580 or newer; the container needs --gpus)")
+    vis = [x.strip() for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
     for line in smi.splitlines():
         i, _, tot, used, _ = [x.strip() for x in line.split(",")]
+        if vis and all(v.isdigit() for v in vis) and i not in vis:       # another job's GPU
+            continue
         if not tot[0].isdigit():
             say(False, f"GPU {i} reports no memory size", "a sliced (MIG) GPU is too small; ask for a whole one")
             continue
@@ -254,8 +350,10 @@ def doctor(a, api, repo):
     raise SystemExit(bool(bad))
 
 
-def launch(a):
-    """one `next` per GPU, each with its own log file. The queue on Hugging Face keeps them on different runs."""
+def launch(a, api, repo):
+    """One `next` per GPU, each with its own log file. The queue on Hugging Face keeps them on different runs. A `next` that stops with
+    an error is started again after five minutes (--restarts times). With --analyses the first GPU runs the step-0 analysis before
+    it trains, and the search-and-reading swap and the report once the queue is empty."""
     gpus, logs = [g.strip() for g in a.gpus.split(",") if g.strip()], os.path.join(a.root, "logs")
     if a.gpus == "all" and os.environ.get("CUDA_VISIBLE_DEVICES"):      # the GPUs the scheduler gave this job
         gpus = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
@@ -267,25 +365,66 @@ def launch(a):
     os.makedirs(logs, exist_ok=True)
     free = shutil.disk_usage(a.root).free / 1e9
     print(f"{len(gpus)} GPUs | scratch {a.root} ({free:.0f} GB free) | time left {time_left(a) / 3600:.1f} h | logs {logs}/gpu*.log", flush=True)
-    args = [sys.executable, "-u", "-m", "rac", "next", "--root", a.root]
-    for k in ("setup", "stage", "hours", "repo"):
-        if getattr(a, k):
-            args += [f"--{k}", str(getattr(a, k))]
-    args += [f for f, on in (("--no-match", a.no_match), ("--offline", a.offline)) if on]
-    ps = []
+    common = ["--root", a.root, "--model", a.model] + (["--repo", a.repo] if a.repo else [])
+    common += [f for f, on in (("--no-match", a.no_match), ("--offline", a.offline)) if on]
+    which = [x for k in ("setup", "stage") if getattr(a, k) for x in (f"--{k}", str(getattr(a, k)))]      # for `next` only
+    codes, rd = {}, runs_dir("closed", a.model)
+
+    def run(g, f, *cmd):
+        f.write(f"\n######## {time.strftime('%Y-%m-%d %H:%M:%S')} gpu {g}: rac {' '.join(cmd)}\n"); f.flush()
+        return subprocess.run([sys.executable, "-u", "-m", "rac", *cmd, *common], env=dict(os.environ, CUDA_VISIBLE_DEVICES=g),
+                              stdout=f, stderr=subprocess.STDOUT).returncode
+
+    def stored(path):
+        try:
+            return path in set(api.list_repo_files(repo, repo_type="dataset"))
+        except Exception:
+            return False
+
+    def training():
+        try:
+            b = Board(api, repo)
+            return any(b.state(e["folder"], e["name"], e["steps"], model=MODELS[e["model"]])[0] == "running"
+                       for e in wanted([int(x) for x in a.stage.split(",")] if a.stage else None, a.setup))
+        except Exception:
+            return False
+
+    def chain(k, g):
+        time.sleep(k * a.stagger)             # so that two processes do not claim the same run at the same moment
+        extra = a.analyses and k == 0
+        with open(os.path.join(logs, f"gpu{g}.log"), "a") as f:
+            if extra and not stored(f"excess_{rd}/report.txt") and time_left(a) > 4 * 3600:
+                run(g, f, "excess")           # if it fails, the log says why; training starts all the same
+            rc, n = 0, 0
+            while time_left(a) > 3600:
+                left = time_left(a)
+                rc = run(g, f, "next", *which, *([] if left == float("inf") else ["--hours", f"{left / 3600:.2f}"]))
+                n += 1
+                if rc == 0 or n > a.restarts:
+                    break
+                f.write(f"!!! stopped with an error; starting again in 5 minutes ({n}/{a.restarts})\n"); f.flush()
+                time.sleep(300)
+            while extra and rc == 0 and training() and time_left(a) > 4 * 3600:
+                time.sleep(600)               # the swap needs the checkpoints of the runs that other GPUs are still training
+            if extra and rc == 0 and time_left(a) > 4 * 3600:
+                if not stored(f"swap_{rd}/report.txt"):
+                    run(g, f, "swap")
+                run(g, f, "report")
+            codes[g] = rc
+
+    ts = [threading.Thread(target=chain, args=(k, g)) for k, g in enumerate(gpus)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
     for g in gpus:
-        f = open(os.path.join(logs, f"gpu{g}.log"), "a")
-        ps.append(subprocess.Popen(args, env=dict(os.environ, CUDA_VISIBLE_DEVICES=g), stdout=f, stderr=subprocess.STDOUT))
-        time.sleep(a.stagger)             # so that two processes do not claim the same run at the same moment
-    codes = [p.wait() for p in ps]
-    for g, c in zip(gpus, codes):
-        print(f"gpu {g}: {'finished' if c == 0 else f'stopped with an error, see {logs}/gpu{g}.log'}")
-    raise SystemExit(int(any(codes)))
+        print(f"gpu {g}: {'finished' if codes.get(g) == 0 else f'stopped with an error, see {logs}/gpu{g}.log'}")
+    raise SystemExit(int(any(codes.get(g) != 0 for g in gpus)))
 
 
 def main():
     p = argparse.ArgumentParser(prog="rac", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["next", "launch", "fetch", "doctor", "sync", "plan", "train", "report", "swap", "samplevote", "excess", "coverage", "judge", "evalwiki", "status", "smoke"])
+    p.add_argument("cmd", choices=["next", "launch", "fetch", "doctor", "sync", "plan", "train", "report", "swap", "samplevote", "excess", "coverage", "judge", "evalwiki", "status", "smoke", "hfcheck"])
     p.add_argument("runs", nargs="*", help="train: arm:seed. swap, samplevote: base or run@step. judge: run names")
     p.add_argument("--setup", choices=["closed", "wiki"])
     p.add_argument("--stage", help="next: only these stages of the plan, for example 1 or 1,2")
@@ -299,12 +438,17 @@ def main():
     p.add_argument("--min-votes", type=int, help="voters a label needs")
     p.add_argument("--samples", type=int, default=12)
     p.add_argument("--judge-model", default="meta-llama/Llama-3.1-8B-Instruct" if ONLY else "Qwen/Qwen2.5-14B-Instruct")
-    p.add_argument("--repo", help="Hugging Face dataset repo (default <you>/evigate-runs)")
+    p.add_argument("--repo", default=os.environ.get("RAC_REPO"), help="Hugging Face dataset repo (default $RAC_REPO, else <you>/evigate-runs)")
+    p.add_argument("--analyses", action="store_true", help="launch: step-0 analysis before training, swap and report after it, on the first GPU")
+    p.add_argument("--restarts", type=int, default=20, help="launch: how often a stopped `next` is started again")
+    p.add_argument("--quick", action="store_true", help="hfcheck: only test whether Hugging Face can be reached")
     p.add_argument("--root", default=os.environ.get("RAC_ROOT") or ("/content/rac" if COLAB else os.path.expanduser("~/rac_scratch")), help="scratch folder on the machine's disk")
-    p.add_argument("--no-match", action="store_true", help="do not copy the settings of the November runs")
+    p.add_argument("--no-match", action="store_true", default=bool(os.environ.get("RAC_NO_MATCH")), help="do not copy the settings of the November runs")
     a = p.parse_args()
     if a.cmd == "smoke":
         return smoke()
+    if a.cmd == "hfcheck":
+        return hfcheck(a)
     specs = parse_runs(a.runs) if a.cmd == "train" else []
     if a.cmd == "train" and not specs:
         raise SystemExit("name at least one run, for example: python -m rac train rac:2")
@@ -316,19 +460,33 @@ def main():
     if a.cmd == "report":
         return worker(dict(hf_repo=repo, local_root=a.root, hub_dir=hub_dir(a), model=MODELS[a.model]), "report")
     if a.cmd == "launch":
-        return launch(a)
+        return launch(a, api, repo)
     if a.cmd == "fetch":                       # with internet: models, data, November's settings and what exists of this model's runs
         ref, hub = reference_settings(api, repo, "closed", a.no_match), os.path.join(a.root, "hub")
         from huggingface_hub import snapshot_download
-        snapshot_download(repo, repo_type="dataset", local_dir=hub, allow_patterns=[f"{REFERENCE['closed'][0]}/config.json", f"{runs_dir('closed', a.model)}/**"])
+        rd = runs_dir("closed", a.model)                 # this model's earlier runs, unless this machine already has results of its own:
+        mine = [] if os.path.isdir(os.path.join(hub, rd)) else [f"{rd}/**"]      # a download must never replace newer local files
+        snapshot_download(repo, repo_type="dataset", local_dir=hub, allow_patterns=[f"{REFERENCE['closed'][0]}/config.json"] + mine)
         return worker(dict(ref, hf_repo=repo, local_root=a.root, model=MODELS[a.model]), "fetch", tries=3)
     if a.cmd == "sync":                        # with internet: upload what the offline jobs produced
         hub = os.path.join(a.root, "hub")
-        folders = sorted({runs_dir(s, m) for s in ("closed", "wiki") for m in MODELS if m != "7b"} & set(os.listdir(hub)))
+        ref = {runs_dir("closed", "7b"), runs_dir("wiki", "7b")}        # the 7B folders hold only what `fetch` downloaded as a reference
+        folders = sorted(d for d in os.listdir(hub) if os.path.isdir(os.path.join(hub, d)) and d not in ref) if os.path.isdir(hub) else []
+        failed = []
         for f in folders:
-            api.upload_folder(folder_path=os.path.join(hub, f), path_in_repo=f, repo_id=repo, repo_type="dataset", commit_message=f"sync {f}",
-                              ignore_patterns=["*.part"])
-            print(f"uploaded {f} to {repo}")
+            for t in range(3):
+                try:
+                    api.upload_folder(folder_path=os.path.join(hub, f), path_in_repo=f, repo_id=repo, repo_type="dataset",
+                                      commit_message=f"sync {f} {time.strftime('%H:%M:%S')}", ignore_patterns=["*.part"])
+                    print(f"uploaded {f} to {repo}", flush=True)
+                    break
+                except Exception as e:
+                    print(f"upload of {f} failed ({t + 1}/3): {str(e)[:200]}", flush=True)
+                    time.sleep(30 * (t + 1))
+            else:
+                failed.append(f)
+        if failed:
+            raise SystemExit(f"not uploaded: {failed}. Run `sync` again")
         return print("nothing to upload yet") if not folders else None
     if a.cmd == "doctor":
         return doctor(a, api, repo)
