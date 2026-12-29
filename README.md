@@ -41,6 +41,21 @@ tested are skipped, so run it again whenever new runs have finished. The two run
 from google.colab import runtime; runtime.unassign()
 ```
 
+## A GPU server with Docker (one or more 80 GB GPUs per machine)
+
+Needs an NVIDIA driver 580 or newer, the NVIDIA container toolkit, and about 80 GB of disk. Run this on every machine. The machines need no
+connection to each other: the queue on Hugging Face gives each GPU a different run, and Colab sessions can work on it at the same time.
+```bash
+git clone https://github.com/mirsazzathossain/rac-search.git && cd rac-search
+export HF_TOKEN=...             # write access
+./docker/run.sh build           # before the GPU time starts, if the machine is reachable
+./docker/run.sh fetch           # also before: downloads the model and the datasets
+./docker/run.sh doctor          # must end with READY
+./docker/run.sh start 10        # trains for 10 hours on every GPU, then saves and stops
+./docker/run.sh logs            # follow it (Ctrl+C only leaves the log)
+```
+Give `start` about 30 minutes less than the time you have. An unfinished run is saved and continues anywhere, on this server or on Colab.
+
 ## Order of the runs (28 left after the five November runs)
 
 1. Our method: anchor on reading only, search only, answer span only, reasoning only, voters by evidence set

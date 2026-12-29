@@ -124,14 +124,22 @@ class Trainer:
 
     # ---------------------------------------------------------------- saving and resuming (Hugging Face only)
     def _resume_from_hub(self):
-        if any(os.path.exists(os.path.join(self.rdir, f)) for f in ("state.json", "DONE")):
-            return
+        """use the hub's copy unless the local one is at least as far (a server keeps its disk; the run may have moved on elsewhere)"""
+        st = os.path.join(self.rdir, "state.json")
         files = [f for f in self.hub.files() if f.startswith(self.hub_path + "/")]   # raises if the hub is unreachable
+        if f"{self.hub_path}/state.json" in files:
+            tmp = os.path.join(ROOT, "hub_state")
+            self.hub.pull([f"{self.hub_path}/state.json"], tmp)
+            far = json.load(open(os.path.join(tmp, self.hub_path, "state.json")))["step"]
+            if os.path.exists(st) and json.load(open(st))["step"] >= far:
+                return
+        elif os.path.exists(st):
+            return
         if files:
+            shutil.rmtree(self.rdir, ignore_errors=True); mkd(self.rdir)
             self.hub.pull([self.hub_path + "/*", self.hub_path + "/**"], ROOT)
             log(f"[train {self.name}] pulled {len(files)} files from the hub")
-            if os.path.exists(os.path.join(self.rdir, "state.json")) and \
-                    not os.path.exists(os.path.join(self.rdir, "ckpt", "adapter_model.safetensors")):
+            if os.path.exists(st) and not os.path.exists(os.path.join(self.rdir, "ckpt", "adapter_model.safetensors")):
                 raise RuntimeError("state.json pulled without its checkpoint; refusing to resume")
 
     def _load_adapter(self, path):

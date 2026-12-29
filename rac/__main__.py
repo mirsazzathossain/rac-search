@@ -1,5 +1,7 @@
 """Command line. Examples:
   python -m rac next                            do the next runs of the paper until the session's time is up (start this everywhere)
+  python -m rac launch --gpus 0,1,2,3           the same on a server: one `next` per GPU, all sharing one data folder
+  python -m rac fetch | doctor                  download everything; check the machine (before GPU time starts)
   python -m rac plan                            every run of the paper: done, running, paused or not started
   python -m rac train rac:2                     one chosen run (arm:seed)
   python -m rac report                          all tables, from Hugging Face
@@ -7,7 +9,7 @@
   python -m rac evalwiki                        test every finished closed-corpus run on the seven Wikipedia benchmarks (no training)
   python -m rac status                          runs and storage on Hugging Face
   python -m rac smoke                           test of the whole pipeline on a toy model (CPU)"""
-import argparse, json, os, subprocess, sys, time, uuid
+import argparse, json, os, shutil, subprocess, sys, time, uuid
 from .config import ALIAS, ARMS, DEFAULTS, MODELS, run_name, runs_dir
 from .plan import OPTIONAL, STAGES, Board, pick, wanted
 
@@ -22,7 +24,12 @@ def hf(args):
     from huggingface_hub import HfApi
     assert os.environ.get("HF_TOKEN"), "HF_TOKEN is not set (see the first cell in the README)"
     api = HfApi(token=os.environ["HF_TOKEN"])
-    return api, args.repo or f"{api.whoami()['name']}/evigate-runs"
+    if args.repo:
+        return api, args.repo
+    try:
+        return api, f"{api.whoami()['name']}/evigate-runs"
+    except Exception as e:
+        raise SystemExit(f"Hugging Face did not accept HF_TOKEN, or it cannot be reached from here: {str(e)[:200]}")
 
 
 def parse_runs(specs):
@@ -58,7 +65,7 @@ def reference_settings(api, repo, setup, skip):
 def worker(cfg, *args, tries=1, owner=""):
     """run one stage in its own process. Returns False if training stopped at the session limit (saved, to be continued)."""
     os.makedirs(cfg["local_root"], exist_ok=True)
-    path = os.path.join(cfg["local_root"], "config.json")
+    path = os.path.join(cfg["local_root"], f"config_{os.getpid()}.json")      # several GPUs share this folder
     with open(path, "w") as f:
         json.dump(cfg, f, indent=1)
     env = dict(os.environ, RAC_CONFIG=path, RAC_OWNER=owner, VLLM_WORKER_MULTIPROC_METHOD="spawn", TOKENIZERS_PARALLELISM="false",
@@ -72,18 +79,31 @@ def worker(cfg, *args, tries=1, owner=""):
     raise SystemExit(1)
 
 
+COLAB, STARTED = os.path.isdir("/content"), time.time()
+
+
 def session_deadline(hours):
-    """when this session must have saved: `hours` after the machine's container started"""
-    try:
-        start = os.stat("/proc/1").st_ctime
-    except OSError:
-        start = time.time()
-    return start + hours * 3600
+    """when this session must have saved, or None if nothing limits it. Colab: 11.25 h after the machine started, unless --hours says
+    otherwise. Slurm: 20 minutes before the job's end. Other machines: --hours after this command started, if given."""
+    if COLAB:
+        return os.stat("/proc/1").st_ctime + (hours or 11.25) * 3600
+    ends = [float(os.environ["SLURM_JOB_END_TIME"]) - 1200] if os.environ.get("SLURM_JOB_END_TIME") else []
+    if hours:
+        ends.append(STARTED + hours * 3600)
+    return min(ends) if ends else None
+
+
+def time_left(a):
+    d = session_deadline(a.hours)
+    return float("inf") if d is None else d - time.time()
 
 
 def gpu_gb():
+    """memory of the GPU this process will use"""
+    dev = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
     try:
-        o = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True)
+        o = subprocess.run(["nvidia-smi", *(["-i", dev] if dev else []), "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True)
         return float(o.stdout.split()[0]) / 1024
     except (OSError, IndexError, ValueError):
         return 0.0
@@ -131,7 +151,7 @@ def train_one(e, a, api, repo, owner, refs):
                steps=e["steps"], model=MODELS[e["model"]], deadline=session_deadline(a.hours),
                # at step 0 every 7B run is the same untrained model, already evaluated in November
                eval_from=100 if e["setup"] == "closed" and e["model"] == "7b" else 0, **e["cfg"])
-    print(f"\n######## {e['folder']}/{e['name']} to step {e['steps']} | {(cfg['deadline'] - time.time()) / 3600:.1f} h left in this session", flush=True)
+    print(f"\n######## {e['folder']}/{e['name']} to step {e['steps']} | time left: {time_left(a) / 3600:.1f} h", flush=True)
     board = Board(api, repo)
     try:
         worker(cfg, "prepare", tries=2)
@@ -145,9 +165,9 @@ def train_one(e, a, api, repo, owner, refs):
 
 
 def do_next(a, api, repo):
-    owner, refs, skip = uuid.uuid4().hex[:12], {}, set()
+    owner, refs, skip, failed = uuid.uuid4().hex[:12], {}, set(), 0
     runs = wanted([int(x) for x in a.stage.split(",")] if a.stage else None, a.setup)
-    while session_deadline(a.hours) - time.time() > 3600:        # less than an hour left is not worth a start
+    while time_left(a) > 3600:        # less than an hour left is not worth a start
         board = Board(api, repo)
         e = pick(board, runs, owner, skip)
         if e is None:
@@ -155,19 +175,105 @@ def do_next(a, api, repo):
             return
         if not board.claim(e["folder"], e["name"], owner):
             continue
-        if not train_one(e, a, api, repo, owner, refs):
-            return
+        try:
+            if not train_one(e, a, api, repo, owner, refs):
+                return
+            failed = 0
+        except SystemExit:
+            failed += 1
+            print(f"!!! {e['name']} failed and is left for later ({failed} in a row)", flush=True)
+            if failed == 2:           # two different runs failing means the machine or the setup is broken, not the run
+                raise
         skip.add((e["folder"], e["name"], e["steps"]))
-    print("less than an hour left in this session: stopping here. Start `python -m rac next` in a new session")
+    print("less than an hour left: stopping here. Start the same command again in a new session")
+
+
+def doctor(a, api, repo):
+    """checks everything that would otherwise fail in the first minutes of paid GPU time"""
+    bad = []
+    def say(ok, what, fix=""):
+        print(f"  {'ok  ' if ok else 'FAIL'}  {what}" + ("" if ok else f"  ->  {fix}"), flush=True)
+        if not ok:
+            bad.append(what)
+    try:
+        smi = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        smi = ""
+    print(smi or "nvidia-smi shows no GPU")
+    code = ("import torch; assert torch.cuda.is_available(), 'PyTorch cannot use the GPU'\nfor i in range(torch.cuda.device_count()):\n"
+            " x = torch.randn(2048, 2048, device=f'cuda:{i}', dtype=torch.bfloat16); (x @ x).sum().item()\nimport vllm, peft\n"
+            "print(f'torch {torch.__version__}, vLLM {vllm.__version__}, peft {peft.__version__}, {torch.cuda.device_count()} GPU(s)')")
+    t = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    say(t.returncode == 0, "GPU computes: " + (t.stdout.strip().splitlines() or [""])[-1],
+        (t.stderr.strip().splitlines() or ["?"])[-1][:200] + " (the driver must be 580 or newer; the container needs --gpus)")
+    for line in smi.splitlines():
+        i, _, tot, used, _ = [x.strip() for x in line.split(",")]
+        if not tot[0].isdigit():
+            say(False, f"GPU {i} reports no memory size", "a sliced (MIG) GPU is too small; ask for a whole one")
+            continue
+        say(float(tot.split()[0]) > 70000, f"GPU {i} has {tot}", "training needs 80 GB")
+        say(float(used.split()[0]) < 2000, f"GPU {i} is free ({used} in use)", "another process is using it")
+    os.makedirs(a.root, exist_ok=True)
+    free = shutil.disk_usage(a.root).free / 1e9
+    say(free > 60, f"disk: {free:.0f} GB free at {a.root}", "60 GB needed; set SCRATCH to a bigger disk")
+    ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    say(ram > 60, f"memory: {ram:.0f} GB", "at least 60 GB is advisable")
+    try:
+        api.upload_file(path_or_fileobj=time.ctime().encode(), path_in_repo="doctor.txt", repo_id=repo, repo_type="dataset", commit_message="doctor")
+        say(True, f"Hugging Face: can write to {repo}")
+    except Exception as e:
+        say(False, f"Hugging Face: cannot write to {repo}", str(e)[:200])
+    try:
+        reference_settings(api, repo, "closed", a.no_match)
+        board = Board(api, repo)
+        open_ = [e["name"] for e in wanted(None, "closed") if board.state(e["folder"], e["name"], e["steps"], model=MODELS[e["model"]])[0] in ("new", "paused")]
+        say(True, f"queue: {len(open_)} closed-corpus runs to do, first: {', '.join(open_[:4])}")
+    except (Exception, SystemExit) as e:
+        say(False, "queue", str(e)[:200])
+    from huggingface_hub import try_to_load_from_cache
+    say(isinstance(try_to_load_from_cache(MODELS["7b"], "config.json"), str), "the model is downloaded", "run fetch first")
+    print("\nREADY" if not bad else f"\n{len(bad)} problem(s) to fix before starting")
+    raise SystemExit(bool(bad))
+
+
+def launch(a):
+    """one `next` per GPU, each with its own log file. The queue on Hugging Face keeps them on different runs."""
+    gpus, logs = [g.strip() for g in a.gpus.split(",") if g.strip()], os.path.join(a.root, "logs")
+    if a.gpus == "all":
+        o = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True, text=True)
+        gpus = o.stdout.split()
+    if not gpus:
+        raise SystemExit("no GPU found")
+    os.makedirs(logs, exist_ok=True)
+    free = shutil.disk_usage(a.root).free / 1e9
+    print(f"{len(gpus)} GPUs | scratch {a.root} ({free:.0f} GB free) | time left {time_left(a) / 3600:.1f} h | logs {logs}/gpu*.log", flush=True)
+    args = [sys.executable, "-u", "-m", "rac", "next", "--root", a.root]
+    for k in ("setup", "stage", "hours", "repo"):
+        if getattr(a, k):
+            args += [f"--{k}", str(getattr(a, k))]
+    if a.no_match:
+        args.append("--no-match")
+    ps = []
+    for g in gpus:
+        f = open(os.path.join(logs, f"gpu{g}.log"), "a")
+        ps.append(subprocess.Popen(args, env=dict(os.environ, CUDA_VISIBLE_DEVICES=g), stdout=f, stderr=subprocess.STDOUT))
+        time.sleep(a.stagger)             # so that two processes do not claim the same run at the same moment
+    codes = [p.wait() for p in ps]
+    for g, c in zip(gpus, codes):
+        print(f"gpu {g}: {'finished' if c == 0 else f'stopped with an error, see {logs}/gpu{g}.log'}")
+    raise SystemExit(int(any(codes)))
 
 
 def main():
     p = argparse.ArgumentParser(prog="rac", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["next", "plan", "train", "report", "swap", "samplevote", "excess", "coverage", "judge", "evalwiki", "status", "smoke"])
+    p.add_argument("cmd", choices=["next", "launch", "fetch", "doctor", "plan", "train", "report", "swap", "samplevote", "excess", "coverage", "judge", "evalwiki", "status", "smoke"])
     p.add_argument("runs", nargs="*", help="train: arm:seed. swap, samplevote: base or run@step. judge: run names")
     p.add_argument("--setup", choices=["closed", "wiki"])
     p.add_argument("--stage", help="next: only these stages of the plan, for example 1 or 1,2")
-    p.add_argument("--hours", type=float, default=11.25, help="save and stop this long after the session started (Colab ends it at 12 h)")
+    p.add_argument("--hours", type=float, help="save and stop after this many hours (default: 11.25 on Colab, no limit elsewhere)")
+    p.add_argument("--gpus", default="all", help="launch: GPU numbers, for example 0,1 (default: all)")
+    p.add_argument("--stagger", type=float, default=30, help=argparse.SUPPRESS)
     p.add_argument("--model", choices=sorted(MODELS), default="7b")
     p.add_argument("--steps", type=int, default=300)
     p.add_argument("--beta", type=float, help="KL weight"); p.add_argument("--theta", type=float, help="answer clustering threshold")
@@ -175,7 +281,7 @@ def main():
     p.add_argument("--samples", type=int, default=12)
     p.add_argument("--judge-model", default="Qwen/Qwen2.5-14B-Instruct")
     p.add_argument("--repo", help="Hugging Face dataset repo (default <you>/evigate-runs)")
-    p.add_argument("--root", default="/content/rac", help="scratch folder on the machine's disk")
+    p.add_argument("--root", default=os.environ.get("RAC_ROOT") or ("/content/rac" if COLAB else os.path.expanduser("~/rac_scratch")), help="scratch folder on the machine's disk")
     p.add_argument("--no-match", action="store_true", help="do not copy the settings of the November runs")
     a = p.parse_args()
     if a.cmd == "smoke":
@@ -190,9 +296,15 @@ def main():
         return show_plan(Board(api, repo))
     if a.cmd == "report":
         return worker(dict(hf_repo=repo, local_root=a.root), "report")
+    if a.cmd == "launch":
+        return launch(a)
+    if a.cmd == "fetch":
+        return worker(dict(hf_repo=repo, local_root=a.root, model=MODELS[a.model]), "fetch", tries=3)
+    if a.cmd == "doctor":
+        return doctor(a, api, repo)
     gb = gpu_gb()
     if gb < (70 if a.cmd in ("next", "train") else 38):
-        raise SystemExit(f"GPU memory {gb:.0f} GB is too small: training needs an 80 GB A100, inference at least 40 GB")
+        raise SystemExit(f"GPU memory {gb:.0f} GB is too small: training needs an 80 GB A100 or H100, inference at least 40 GB")
     if a.cmd == "next":
         return do_next(a, api, repo)
     setup = "wiki" if a.cmd == "evalwiki" else a.setup or "closed"

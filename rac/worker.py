@@ -5,8 +5,23 @@ import sys
 def main():
     stage, args = sys.argv[1], sys.argv[2:]
     if stage == "prepare":
+        import fcntl, os
+        from .config import DATA
         from .data import prepare
-        prepare()
+        os.makedirs(os.path.dirname(DATA), exist_ok=True)
+        with open(DATA + ".lock", "w") as f:       # on a server the first process prepares the data and the others wait for it
+            fcntl.flock(f, fcntl.LOCK_EX)
+            prepare()
+    elif stage == "fetch":
+        from huggingface_hub import snapshot_download
+        from .config import CFG
+        from .data import load_2wiki, load_hotpot, load_musique
+        for m in (CFG["model"], CFG["retriever"]):
+            print("model", m, flush=True)
+            snapshot_download(m, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+        for f, x in ((load_hotpot, "train"), (load_hotpot, "validation"), (load_musique, "train"), (load_musique, "dev"), (load_2wiki, "dev")):
+            print(f.__name__, x, len(f(x)), "questions", flush=True)
+        print("everything is downloaded")
     elif stage == "train":
         from .trainer import Trainer
         Trainer(args[0], int(args[1])).run()
