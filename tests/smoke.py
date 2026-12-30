@@ -36,8 +36,12 @@ def main():
         st = torch.load(f"{c['local_root']}/runs7b/{arm}{'' if arm == 'vote' else '_b5'}_s1/ckpt/optimizer.pt", weights_only=False)["state"]
         g[arm] = torch.cat([st[k]["exp_avg"].flatten() for k in sorted(st)])
     al, rd, se = (g[k] - g["vote"] for k in ("vote_kl", "vote_rkl", "vote_skl"))
-    err = ((al - rd - se).norm() / al.norm()).item()
-    assert min(rd.norm(), se.norm()) > 0 and err < 1e-4, err
+    al, rd, se = al.float(), rd.float(), se.float()
+    err, gap = ((al - rd - se).norm() / al.norm()).item(), (min(rd.norm(), se.norm()) / al.norm()).item()
+    # a GPU trains in bfloat16, which rounds after three digits: measured 1e-3 on an A100, 2e-7 in float32 on a CPU.
+    # A penalty on the wrong turns gives an error of `gap`, 0.1 or more
+    tol = 1e-2 if torch.cuda.is_available() else 1e-4
+    assert gap > 10 * tol and err < tol, f"KL placement: error {err:.1e} (limit {tol:.0e}), a misplaced term would give {gap:.1e}"
     # the Wikipedia code path, on a toy index
     w = dict(base, setup="sr1", runs_dir="runs_sr1", steps=2, local_root=os.path.join(tmp, "wiki"))
     worker(w, "prepare")

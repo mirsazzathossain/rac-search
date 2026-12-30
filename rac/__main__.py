@@ -115,16 +115,25 @@ def hfcheck(a):
                 "a fine-grained token also needs read access to public gated repos (" + str(e)[:80] + ")")
     rd = runs_dir("closed", (ONLY or [a.model])[0])
     have = sorted({f.split("/")[1] for f in files if f.startswith(rd + "/") and f.endswith("/DONE")})
-    todo = [e for e in wanted(None, "closed") if e["name"] not in have]
+    todo = [e for e in wanted(None, "closed") if e["folder"] == rd and e["name"] not in have]
     print(f"        {rd}: {len(have)} finished runs; {len(todo)} in the queue")
     per, limit = (6 if HUB_OPT else 2), (1000 if who.get("isPro") else 100)
     try:
         used = api.dataset_info(repo, expand=["usedStorage"]).used_storage / 1e9
-        print(f"        storage: {repo} uses {used:.0f} GB, history included. A run adds about {per} GB, the queue about {per * len(todo)} GB. "
-              f"This account ({'PRO' if limit > 100 else 'free'}) holds {limit} GB of private data, all its repos together")
-        say(used + per * len(todo) < limit or bool(os.environ.get("RAC_STORAGE_OK")), "the queue fits into the account's private storage",
-            "uploads would be refused part of the way. Either export RAC_HUB_OPTIMIZER=0 (every checkpoint is stored, without the optimizer "
-            "state: about 2 GB a run), or get more storage (PRO: 1 TB); RAC_STORAGE_OK=1 skips this check")
+        room = max(0, int((limit - used) // per))
+        print(f"        storage: {repo} uses {used:.0f} GB, history included. This account ({'PRO' if limit > 100 else 'free'}) holds {limit} GB of "
+              f"private data, all its repos together. A run adds about {per} GB: room for about {room} more runs"
+              + (f", {int((limit - used) // 2)} with RAC_HUB_OPTIMIZER=0" if HUB_OPT else ""))
+        ok = bool(os.environ.get("RAC_STORAGE_OK"))
+        if ONLY:                                     # this machine works through the queue by itself
+            say(len(todo) <= room or ok, f"the queue ({len(todo)} runs) fits into the account's private storage",
+                "uploads would be refused part of the way. Either export RAC_HUB_OPTIMIZER=0 (every checkpoint is stored, without the optimizer "
+                "state: about 2 GB a run), or get more storage (PRO: 1 TB); RAC_STORAGE_OK=1 skips this check")
+        else:
+            say(room >= 1 or ok, "one more run fits into the account's private storage",
+                "export RAC_HUB_OPTIMIZER=0 (about 2 GB a run), or get more storage (PRO: 1 TB); RAC_STORAGE_OK=1 skips this check")
+            if len(todo) > room:
+                print(f"        the whole queue of this model ({len(todo)} runs) would not fit; name the runs you need with `train`")
     except Exception as e:
         print(f"        storage: could not read it ({str(e)[:100]}); a run adds about {per} GB, a free account holds {limit} GB of private data")
     if bad:
@@ -330,7 +339,7 @@ def doctor(a, api, repo):
     say(free > 60, f"disk: {free:.0f} GB free at {a.root}", "60 GB needed; set SCRATCH to a bigger disk")
     ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
     say(ram > 60, f"memory: {ram:.0f} GB", "at least 60 GB is advisable")
-    model = MODELS[(ONLY or ["7b"])[0]]
+    model = MODELS[(ONLY or [a.model])[0]]
     try:
         api.upload_file(path_or_fileobj=time.ctime().encode(), path_in_repo="doctor.txt", repo_id=repo, repo_type="dataset", commit_message="doctor")
         say(True, f"results folder {hub_dir(a)} is writable" if a.offline else f"Hugging Face: can write to {repo}")
@@ -344,8 +353,12 @@ def doctor(a, api, repo):
     except (Exception, SystemExit) as e:
         say(False, "queue", str(e)[:200])
     from huggingface_hub import try_to_load_from_cache
-    say(isinstance(try_to_load_from_cache(model, "config.json"), str), f"{model} is downloaded", "run fetch first")
-    say(os.path.exists(os.path.join(a.root, "data", "TEXT")), "questions and passages are ready", "run fetch first")
+    for ok, what, missing in ((isinstance(try_to_load_from_cache(model, "config.json"), str), f"{model} is downloaded", f"{model} is not downloaded yet"),
+                              (os.path.exists(os.path.join(a.root, "data", "TEXT")), "questions and passages are ready", "questions and passages are not built yet")):
+        if ok or a.offline or ONLY:                  # a machine without internet, or one set up with `fetch`
+            say(ok, what, "run fetch first")
+        else:
+            print(f"  note  {missing}; `train` and `next` do that at their start", flush=True)
     print("\nREADY" if not bad else f"\n{len(bad)} problem(s) to fix before starting")
     raise SystemExit(bool(bad))
 
