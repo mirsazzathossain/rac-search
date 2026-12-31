@@ -54,20 +54,50 @@ def _disk_free_gb(path):
     return shutil.disk_usage(mkd(path)).free / 2**30
 
 
+def _corpus_lines(src):
+    """the lines of wiki-18.jsonl.gz. The hosted file is a gzipped tar archive with one member, not a plain gzipped jsonl:
+    read as plain gzip, the first line starts with the 512-byte tar header and the zero padding at the end counts as a line.
+    Read the member when the tar magic is there, and the plain gzip stream otherwise."""
+    with gzip.open(src, "rb") as g:
+        head = g.read(512)
+    if len(head) == 512 and head[257:262] == b"ustar":
+        import tarfile
+        with tarfile.open(src, "r|gz") as tar:
+            for m in tar:
+                if m.isfile():
+                    yield from tar.extractfile(m)
+                    return
+        raise RuntimeError(f"no file inside the tar archive {src}")
+    with gzip.open(src, "rb") as g:
+        yield from g
+
+
 def build_sr1_corpus():
     """wiki-18.jsonl.gz -> one blob of raw lines + int64 line offsets (row i = line i = index row i)"""
     import numpy as np
     from array import array
     blob, offs = os.path.join(DATA, SR1_BLOB), os.path.join(DATA, SR1_OFFS)
     if os.path.exists(blob) and os.path.exists(offs):
-        return
+        with open(blob, "rb") as f:
+            if f.read(1) == b"{":
+                return
+        # written by a version that read the tar archive as plain gzip: line 0 carries the tar header. Build it again
+        log("[prepare] the stored passages start with a tar header; building the passage file again")
+        os.remove(blob)
+        os.remove(offs)
+        meta_p = os.path.join(DATA, SR1_VEC_META)
+        if os.path.exists(meta_p):
+            meta = json.load(open(meta_p))
+            if meta.pop("offset", None) is not None:
+                json.dump(meta, open(meta_p, "w"))
     t0 = time.time()
     src = _sr1_fetch("PeterJinGo/wiki-18-corpus", "wiki-18.jsonl.gz", os.path.join(DATA, "dl"))
     off, pos = array("q"), 0
-    with gzip.open(src, "rb") as f, open(blob + ".tmp", "wb") as out:
-        for line in f:
-            if not line.strip():
+    with open(blob + ".tmp", "wb") as out:
+        for line in _corpus_lines(src):
+            if not line.strip(b"\x00 \t\r\n"):
                 continue
+            assert line[:1] == b"{", f"passage {len(off)} is not a JSON line: {line[:60]!r}"
             off.append(pos)
             out.write(line)
             pos += len(line)
@@ -134,14 +164,19 @@ def make_fake_sr1(root):
     d = CFG.get("fake_dim", 32)
     vec = fake_embed([f'passage: "{t}"\n{x}' for t, x in paras], d)
     cdir = mkd(os.path.join(root, "PeterJinGo__wiki-18-corpus"))
-    with gzip.open(os.path.join(cdir, "wiki-18.jsonl.gz"), "wt") as f:
-        extra = json.dumps(dict(id="extra", contents='"Extra line"\nnot in the index')) + "\n"
-        if CFG.get("fake_extra") == "start":
-            f.write(extra)
-        for i, (t, x) in enumerate(paras):
-            f.write(json.dumps(dict(id=str(i), contents=f'"{t}"\n{x}')) + "\n")
-        if CFG.get("fake_extra") == "end":
-            f.write(extra)
+    extra = json.dumps(dict(id="extra", contents='"Extra line"\nnot in the index')) + "\n"
+    text = (extra if CFG.get("fake_extra") == "start" else "") + "".join(
+        json.dumps(dict(id=str(i), contents=f'"{t}"\n{x}')) + "\n" for i, (t, x) in enumerate(paras)) + (extra if CFG.get("fake_extra") == "end" else "")
+    if CFG.get("fake_tar", True):              # as hosted: a tar archive with one member inside the gzip
+        import io, tarfile
+        raw = text.encode()
+        with tarfile.open(os.path.join(cdir, "wiki-18.jsonl.gz"), "w:gz", format=tarfile.GNU_FORMAT) as tar:
+            info = tarfile.TarInfo("data00/flashrag_indexes/wiki_dpr_100w/wiki_dump.jsonl")
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    else:
+        with gzip.open(os.path.join(cdir, "wiki-18.jsonl.gz"), "wt") as f:
+            f.write(text)
     raw = b"IxFI" + struct.pack("<iqqqBi", d, len(vec), 1 << 20, 1 << 20, 1, 0) + struct.pack("<Q", vec.size) + vec.astype("<f4").tobytes()
     idir = mkd(os.path.join(root, "PeterJinGo__wiki-18-e5-index"))
     cut = 45 + 4 * d * (len(vec) // 2) + 7   # split inside a row, as `split` would
@@ -190,9 +225,10 @@ def prepare_sr1():
 
 
 def align_sr1():
-    """Which corpus line belongs to index row i? The hosted corpus has one more line than the index (21015325 vs 21015324).
-    Re-encode passages with E5 ("passage: " + contents, as the index was built) and compare with the stored vectors for corpus
-    offsets 0 and 1 (row i <-> line i + offset); keep the offset whose cosines are clearly highest, refuse if neither is."""
+    """Which corpus line belongs to index row i? Re-encode passages with E5 ("passage: " + contents, as the index was built)
+    and compare with the stored vectors. The corpus and the index should have the same number of rows (21015324); if the corpus
+    has one line more, both offsets 0 and 1 are tried (row i <-> line i + offset) and the clearly better one is kept.
+    Refuses if no offset fits."""
     import numpy as np
     meta_p = os.path.join(DATA, SR1_VEC_META)
     meta = json.load(open(meta_p))
